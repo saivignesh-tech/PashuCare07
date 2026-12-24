@@ -332,6 +332,13 @@
     "orderPlacedToast": "दवा ऑर्डर पशु औषधालय को भेज दिया गया!",
     "ordersTitle": "दवा ऑर्डर स्थिति ट्रैकिंग",
     "advanceStep": "अगला डिलीवरी चरण",
+    "orderFullRx": "पूरा Rx ऑर्डर करें",
+    "itemBreakdownTitle": "ऑर्डर की गई दवाओं का विवरण ({count})",
+    "drugNameLabel": "दवा का नाम",
+    "dosageLabel": "खुराक",
+    "quantityLabel": "मात्रा",
+    "statusLabel": "स्थिति",
+    "legacyOrderFallback": "पुराना ऑर्डर रिकॉर्ड — इस संग्रहीत ऑर्डर के लिए विस्तृत दवा लाइन आइटम उपलब्ध नहीं हैं।",
     "steps": {
       "Prescribed": "निर्धारित (Prescribed)",
       "Packed at Vet Pharmacy": "पशु औषधालय में पैक किया गया",

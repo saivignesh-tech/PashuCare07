@@ -332,6 +332,13 @@
     "orderPlacedToast": "Medicine order sent to Vet Pharmacy!",
     "ordersTitle": "Medicine Order Tracking",
     "advanceStep": "Advance Delivery Stage",
+    "orderFullRx": "Order Full Rx",
+    "itemBreakdownTitle": "Ordered Medicine Line Items ({count})",
+    "drugNameLabel": "Drug Name",
+    "dosageLabel": "Dosage",
+    "quantityLabel": "Quantity",
+    "statusLabel": "Status",
+    "legacyOrderFallback": "Legacy order record — detailed medicine line items are unavailable for this archived order.",
     "steps": {
       "Prescribed": "Prescribed",
       "Packed at Vet Pharmacy": "Packed at Vet Pharmacy",

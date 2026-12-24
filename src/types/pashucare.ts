@@ -160,7 +160,19 @@ export interface MedicineOrderItem {
   medicine: string;
   dosage: string;
   duration: string;
+  quantity?: string;
   price: number;
+  caseId?: string;
+  animalName?: string;
+}
+
+export interface PrescriptionLineItem {
+  drugName: string;
+  dosage: string;
+  quantity: string;
+  status: OrderStatus;
+  price?: number;
+  duration?: string;
   caseId?: string;
   animalName?: string;
 }
@@ -169,7 +181,7 @@ export interface MedicineOrder {
   id: string;
   farmerId: string;
   animalId?: string;
-  items: MedicineOrderItem[];
+  items: PrescriptionLineItem[];
   totalAmount: number;
   deliveryMethod: DeliveryMethod;
   deliveryAddress: string;

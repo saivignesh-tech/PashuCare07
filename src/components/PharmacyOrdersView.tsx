@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import {
+  AlertCircle,
   CheckCircle2,
   ClipboardCheck,
   Package,
@@ -12,7 +13,13 @@ import {
 } from "lucide-react";
 import { useLanguage } from "@/context/LanguageContext";
 import { usePashuCare } from "@/context/PashuCareContext";
-import type { Animal, DeliveryMethod, OrderStatus } from "@/types/pashucare";
+import type {
+  Animal,
+  DeliveryMethod,
+  MedicineOrder,
+  OrderStatus,
+  PrescriptionItem,
+} from "@/types/pashucare";
 
 const ORDER_STEPS: OrderStatus[] = [
   "Prescribed",
@@ -20,6 +27,20 @@ const ORDER_STEPS: OrderStatus[] = [
   "Out for Village Delivery",
   "Delivered",
 ];
+
+function getStatusBadgeStyle(status: OrderStatus): string {
+  switch (status) {
+    case "Delivered":
+      return "border-emerald-300 bg-emerald-100 text-[#14532D]";
+    case "Out for Village Delivery":
+      return "border-amber-300 bg-amber-100 text-[#D97706]";
+    case "Packed at Vet Pharmacy":
+      return "border-emerald-200 bg-emerald-50 text-[#14532D]";
+    case "Prescribed":
+    default:
+      return "border-slate-200 bg-slate-100 text-slate-700";
+  }
+}
 
 interface PharmacyOrdersViewProps {
   scopedAnimals: Animal[];
@@ -46,7 +67,9 @@ export function PharmacyOrdersView({ scopedAnimals }: PharmacyOrdersViewProps) {
       ? `${activeFarmer.village}, ${activeFarmer.district}`
       : "Village Milk Collection Society"
   );
-  const [orderToast, setOrderToast] = useState(false);
+  const [latestConfirmedOrderId, setLatestConfirmedOrderId] = useState<
+    string | null
+  >(null);
 
   const prescribedCases = triageCases.filter(
     (c) =>
@@ -62,22 +85,57 @@ export function PharmacyOrdersView({ scopedAnimals }: PharmacyOrdersViewProps) {
     0
   );
 
+  const resolveAddress = () =>
+    deliveryAddress.trim() ||
+    (activeFarmer
+      ? `${activeFarmer.village}, ${activeFarmer.district}`
+      : "Village Delivery");
+
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (cartItems.length === 0) return;
-    await placeMedicineOrder({
+    const created = await placeMedicineOrder({
       farmerId: activeFarmerId,
       animalId: scopedAnimals[0]?.id,
       deliveryMethod,
-      deliveryAddress:
-        deliveryAddress.trim() ||
-        (activeFarmer
-          ? `${activeFarmer.village}, ${activeFarmer.district}`
-          : "Village Delivery"),
+      deliveryAddress: resolveAddress(),
     });
-    setOrderToast(true);
-    setTimeout(() => setOrderToast(false), 3500);
+    if (created) {
+      setLatestConfirmedOrderId(created.id);
+    }
   };
+
+  const handleOrderFullRx = async (
+    caseId: string,
+    animalId: string,
+    animalName: string | undefined,
+    prescriptions: PrescriptionItem[]
+  ) => {
+    if (prescriptions.length === 0) return;
+    const created = await placeMedicineOrder({
+      farmerId: activeFarmerId,
+      animalId,
+      deliveryMethod,
+      deliveryAddress: resolveAddress(),
+      itemsOverride: prescriptions.map((med) => ({
+        medicine: med.medicine,
+        dosage: med.dosage,
+        duration: med.duration,
+        quantity: med.duration ? `1 Course (${med.duration})` : "1 Unit",
+        price: med.price ?? 150,
+        caseId,
+        animalName,
+      })),
+    });
+    if (created) {
+      setLatestConfirmedOrderId(created.id);
+    }
+  };
+
+  const latestConfirmedOrder: MedicineOrder | undefined =
+    latestConfirmedOrderId
+      ? myOrders.find((o) => o.id === latestConfirmedOrderId)
+      : undefined;
 
   return (
     <div className="space-y-6">
@@ -97,25 +155,42 @@ export function PharmacyOrdersView({ scopedAnimals }: PharmacyOrdersViewProps) {
             <div className="space-y-3">
               {prescribedCases.map((c) => {
                 const animal = animals.find((a) => a.id === c.animalId);
+                const prescriptions = c.prescriptions ?? [];
                 return (
                   <div
                     key={c.id}
                     className="rounded-xl border border-emerald-200 bg-emerald-50/30 p-4 text-xs"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-100 pb-2">
-                      <div className="font-bold text-slate-900">
-                        {animal?.name} ({animal?.earTagId}) —{" "}
-                        {t(`vetTerms.${c.symptomKey}`)}
+                      <div>
+                        <div className="font-bold text-slate-900">
+                          {animal?.name} ({animal?.earTagId}) —{" "}
+                          {t(`vetTerms.${c.symptomKey}`)}
+                        </div>
+                        <span className="text-[11px] text-slate-500">
+                          {t("common.rxDate")}: {c.createdAt.slice(0, 10)}
+                        </span>
                       </div>
-                      <span className="text-[11px] text-slate-500">
-                        {t("common.rxDate")}: {c.createdAt.slice(0, 10)}
-                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleOrderFullRx(
+                            c.id,
+                            c.animalId,
+                            animal?.name,
+                            prescriptions
+                          )
+                        }
+                        className="rounded-lg bg-[#D97706] px-3 py-1.5 text-[11px] font-bold text-white shadow-2xs transition-colors hover:bg-amber-700"
+                      >
+                        {t("pharmacy.orderFullRx")}
+                      </button>
                     </div>
                     {c.vetNotes && (
                       <p className="mt-2 text-slate-600">{c.vetNotes}</p>
                     )}
                     <div className="mt-3 space-y-2">
-                      {(c.prescriptions ?? []).map((med, idx) => {
+                      {prescriptions.map((med, idx) => {
                         const inCart = cartItems.some(
                           (ci) =>
                             ci.medicine === med.medicine && ci.caseId === c.id
@@ -145,6 +220,9 @@ export function PharmacyOrdersView({ scopedAnimals }: PharmacyOrdersViewProps) {
                                     medicine: med.medicine,
                                     dosage: med.dosage,
                                     duration: med.duration,
+                                    quantity: med.duration
+                                      ? `1 Course (${med.duration})`
+                                      : "1 Unit",
                                     price: med.price ?? 150,
                                     caseId: c.id,
                                     animalName: animal?.name,
@@ -184,10 +262,42 @@ export function PharmacyOrdersView({ scopedAnimals }: PharmacyOrdersViewProps) {
             </span>
           </div>
 
-          {orderToast && (
-            <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-[#14532D]">
-              <CheckCircle2 className="h-4 w-4 shrink-0" />
-              <span>{t("pharmacy.orderPlacedToast")}</span>
+          {latestConfirmedOrder && (
+            <div className="space-y-2 rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-xs">
+              <div className="flex items-center gap-2 font-bold text-[#14532D]">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>
+                  {t("pharmacy.orderPlacedToast")} (#
+                  {latestConfirmedOrder.id.toUpperCase()})
+                </span>
+              </div>
+              {Array.isArray(latestConfirmedOrder.items) &&
+              latestConfirmedOrder.items.length > 0 ? (
+                <ul className="space-y-1 pl-6 text-[11px] text-slate-700">
+                  {latestConfirmedOrder.items.map((item, idx) => (
+                    <li
+                      key={idx}
+                      className="flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <span>
+                        <strong>{item.drugName}</strong> — {item.dosage} (
+                        {item.quantity})
+                      </span>
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${getStatusBadgeStyle(
+                          item.status
+                        )}`}
+                      >
+                        {t(`pharmacy.steps.${item.status}`)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="pl-6 text-[11px] text-slate-600">
+                  {t("pharmacy.legacyOrderFallback")}
+                </p>
+              )}
             </div>
           )}
 
@@ -209,7 +319,7 @@ export function PharmacyOrdersView({ scopedAnimals }: PharmacyOrdersViewProps) {
                       </div>
                       <div className="text-[11px] text-slate-500">
                         {item.animalName ? `${item.animalName} • ` : ""}
-                        {item.dosage}
+                        {item.dosage} • {item.quantity ?? item.duration}
                       </div>
                     </div>
                     <div className="flex items-center gap-2">
@@ -285,7 +395,7 @@ export function PharmacyOrdersView({ scopedAnimals }: PharmacyOrdersViewProps) {
         </section>
       </div>
 
-      {/* Order Status Tracking */}
+      {/* Order Status Tracking & Per-Order Line Item Breakdown */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5">
         <h2 className="mb-4 flex items-center gap-2 text-base font-bold text-slate-900">
           <Truck className="h-5 w-5 text-[#14532D]" />
@@ -297,10 +407,18 @@ export function PharmacyOrdersView({ scopedAnimals }: PharmacyOrdersViewProps) {
         <div className="space-y-4">
           {myOrders.map((order) => {
             const currentIdx = ORDER_STEPS.indexOf(order.status);
+            const hasLineItems =
+              Array.isArray(order.items) && order.items.length > 0;
+            const isHighlighted = order.id === latestConfirmedOrderId;
+
             return (
               <div
                 key={order.id}
-                className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-xs"
+                className={`rounded-xl border p-4 text-xs transition-colors ${
+                  isHighlighted
+                    ? "border-emerald-300 bg-emerald-50/40"
+                    : "border-slate-200 bg-slate-50/70"
+                }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -331,16 +449,80 @@ export function PharmacyOrdersView({ scopedAnimals }: PharmacyOrdersViewProps) {
                   </div>
                 </div>
 
-                {/* Items summary */}
-                <div className="mt-2 flex flex-wrap gap-2">
-                  {order.items.map((it, i) => (
-                    <span
-                      key={i}
-                      className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
-                    >
-                      {it.medicine} (₹{it.price})
-                    </span>
-                  ))}
+                {/* Per-Order Line Item Breakdown (with Legacy Order Fallback) */}
+                <div className="mt-3">
+                  {!hasLineItems ? (
+                    <div className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2.5 text-xs text-amber-900">
+                      <AlertCircle className="h-4 w-4 shrink-0 text-[#D97706]" />
+                      <span>{t("pharmacy.legacyOrderFallback")}</span>
+                    </div>
+                  ) : (
+                    <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                      <div className="border-b border-slate-100 bg-slate-50 px-3 py-2 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        {t("pharmacy.itemBreakdownTitle", {
+                          count: order.items.length,
+                        })}
+                      </div>
+                      <div className="divide-y divide-slate-100">
+                        {order.items.map((item, idx) => {
+                          const itemStatus = item.status ?? order.status;
+                          return (
+                            <div
+                              key={idx}
+                              className="grid gap-2 px-3 py-2.5 sm:grid-cols-12 sm:items-center"
+                            >
+                              <div className="sm:col-span-4">
+                                <div className="text-[10px] font-semibold uppercase text-slate-400 sm:hidden">
+                                  {t("pharmacy.drugNameLabel")}
+                                </div>
+                                <div className="font-bold text-slate-900">
+                                  {item.drugName}
+                                </div>
+                                {item.animalName && (
+                                  <div className="text-[11px] text-slate-500">
+                                    {item.animalName}
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="sm:col-span-3">
+                                <div className="text-[10px] font-semibold uppercase text-slate-400 sm:hidden">
+                                  {t("pharmacy.dosageLabel")}
+                                </div>
+                                <span className="text-slate-700">
+                                  {item.dosage}
+                                </span>
+                              </div>
+
+                              <div className="sm:col-span-2">
+                                <div className="text-[10px] font-semibold uppercase text-slate-400 sm:hidden">
+                                  {t("pharmacy.quantityLabel")}
+                                </div>
+                                <span className="font-medium text-slate-800">
+                                  {item.quantity}
+                                </span>
+                                {typeof item.price === "number" && (
+                                  <span className="ml-1.5 text-[11px] font-bold text-[#14532D]">
+                                    • ₹{item.price}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="sm:col-span-3 sm:text-right">
+                                <span
+                                  className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${getStatusBadgeStyle(
+                                    itemStatus
+                                  )}`}
+                                >
+                                  {t(`pharmacy.steps.${itemStatus}`)}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* 4-Step Tracking Stepper */}

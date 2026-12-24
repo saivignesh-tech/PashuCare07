@@ -332,6 +332,13 @@
     "orderPlacedToast": "మందుల ఆర్డర్ వెట్ ఫార్మసీకి పంపబడింది!",
     "ordersTitle": "మందుల ఆర్డర్ ట్రాకింగ్",
     "advanceStep": "తదుపరి డెలివరీ దశ",
+    "orderFullRx": "పూర్తి Rx ఆర్డర్ చేయండి",
+    "itemBreakdownTitle": "ఆర్డర్ చేసిన మందుల వివరాలు ({count})",
+    "drugNameLabel": "మందు పేరు",
+    "dosageLabel": "మోతాదు",
+    "quantityLabel": "పరిమాణం",
+    "statusLabel": "స్థితి",
+    "legacyOrderFallback": "పాత ఆర్డర్ రికార్డు — ఈ ఆర్కైవ్ చేసిన ఆర్డర్ కోసం వివరణాత్మక మందుల జాబితా అందుబాటులో లేదు.",
     "steps": {
       "Prescribed": "సూచించబడింది",
       "Packed at Vet Pharmacy": "వెట్ ఫార్మసీలో ప్యాక్ చేయబడింది",

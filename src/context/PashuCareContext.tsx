@@ -47,6 +47,7 @@ import type {
   MedicineOrderItem,
   OrderStatus,
   PrescriptionItem,
+  PrescriptionLineItem,
   ScheduleTaskType,
   TriageCase,
   UrgencyLevel,
@@ -147,6 +148,7 @@ interface PashuCareContextValue {
     animalId?: string;
     deliveryMethod: DeliveryMethod;
     deliveryAddress: string;
+    itemsOverride?: MedicineOrderItem[];
   }) => Promise<MedicineOrder | null>;
   advanceOrderStatus: (orderId: string) => Promise<void>;
   signInFirebase: (email: string, password: string) => Promise<void>;
@@ -176,6 +178,60 @@ function loadFromStorage<T>(key: string, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+interface LegacyRawOrderItem {
+  drugName?: string;
+  medicine?: string;
+  dosage?: string;
+  quantity?: string;
+  status?: OrderStatus;
+  price?: number;
+  duration?: string;
+  caseId?: string;
+  animalName?: string;
+}
+
+interface LegacyRawOrder {
+  id: string;
+  farmerId: string;
+  animalId?: string;
+  items?: LegacyRawOrderItem[];
+  totalAmount?: number;
+  deliveryMethod?: DeliveryMethod;
+  deliveryAddress?: string;
+  status?: OrderStatus;
+  createdAt?: string;
+}
+
+function normalizeMedicineOrder(raw: LegacyRawOrder): MedicineOrder {
+  const orderStatus: OrderStatus = raw.status ?? "Prescribed";
+  const normalizedItems: PrescriptionLineItem[] = Array.isArray(raw.items)
+    ? raw.items.map((it) => ({
+        drugName: it.drugName ?? it.medicine ?? "Prescribed Medicine",
+        dosage: it.dosage ?? "",
+        quantity:
+          it.quantity ??
+          (it.duration ? `1 Course (${it.duration})` : "1 Unit"),
+        status: it.status ?? orderStatus,
+        price: typeof it.price === "number" ? it.price : undefined,
+        duration: it.duration,
+        caseId: it.caseId,
+        animalName: it.animalName,
+      }))
+    : [];
+
+  return {
+    id: raw.id,
+    farmerId: raw.farmerId,
+    animalId: raw.animalId,
+    items: normalizedItems,
+    totalAmount: typeof raw.totalAmount === "number" ? raw.totalAmount : 0,
+    deliveryMethod: raw.deliveryMethod ?? "COD",
+    deliveryAddress: raw.deliveryAddress ?? "",
+    status: orderStatus,
+    createdAt: raw.createdAt ?? new Date().toISOString(),
+  };
 }
 
 function saveToStorage<T>(key: string, value: T) {
@@ -252,7 +308,7 @@ export function PashuCareProvider({
         STORAGE_KEYS.visits,
         SEED_HOME_VISITS
       );
-      const storedOrders = loadFromStorage<MedicineOrder[]>(
+      const storedOrders = loadFromStorage<LegacyRawOrder[]>(
         STORAGE_KEYS.orders,
         SEED_MEDICINE_ORDERS
       );
@@ -270,7 +326,9 @@ export function PashuCareProvider({
       setTriageCases(storedTriage.length > 0 ? storedTriage : SEED_TRIAGE_CASES);
       setHomeVisits(storedVisits.length > 0 ? storedVisits : SEED_HOME_VISITS);
       setMedicineOrders(
-        storedOrders.length > 0 ? storedOrders : SEED_MEDICINE_ORDERS
+        storedOrders.length > 0
+          ? storedOrders.map(normalizeMedicineOrder)
+          : SEED_MEDICINE_ORDERS
       );
       setActiveFarmerIdState(storedActiveId || SEED_FARMERS[0].id);
       setRoleState(storedRole);
@@ -704,9 +762,28 @@ export function PashuCareProvider({
       animalId?: string;
       deliveryMethod: DeliveryMethod;
       deliveryAddress: string;
+      itemsOverride?: MedicineOrderItem[];
     }) => {
-      if (cartItems.length === 0) return null;
-      const totalAmount = cartItems.reduce(
+      const sourceItems = params.itemsOverride ?? cartItems;
+      if (sourceItems.length === 0) return null;
+
+      const initialStatus: OrderStatus = "Packed at Vet Pharmacy";
+      const lineItemsSnapshot: PrescriptionLineItem[] = sourceItems.map(
+        (item) => ({
+          drugName: item.medicine,
+          dosage: item.dosage,
+          quantity:
+            item.quantity ??
+            (item.duration ? `1 Course (${item.duration})` : "1 Unit"),
+          status: initialStatus,
+          price: Number(item.price) || 0,
+          duration: item.duration,
+          caseId: item.caseId,
+          animalName: item.animalName,
+        })
+      );
+
+      const totalAmount = lineItemsSnapshot.reduce(
         (sum, item) => sum + (Number(item.price) || 0),
         0
       );
@@ -714,11 +791,11 @@ export function PashuCareProvider({
         id: `order-${Date.now()}`,
         farmerId: params.farmerId,
         animalId: params.animalId,
-        items: cartItems,
+        items: lineItemsSnapshot,
         totalAmount,
         deliveryMethod: params.deliveryMethod,
         deliveryAddress: params.deliveryAddress,
-        status: "Packed at Vet Pharmacy",
+        status: initialStatus,
         createdAt: new Date().toISOString(),
       };
       setMedicineOrders((prev) => {
@@ -726,7 +803,9 @@ export function PashuCareProvider({
         saveToStorage(STORAGE_KEYS.orders, updated);
         return updated;
       });
-      setCartItems([]);
+      if (!params.itemsOverride) {
+        setCartItems([]);
+      }
       return newOrder;
     },
     [cartItems]
@@ -745,7 +824,10 @@ export function PashuCareProvider({
         const idx = sequence.indexOf(o.status);
         const nextStatus =
           idx >= 0 && idx < sequence.length - 1 ? sequence[idx + 1] : o.status;
-        return { ...o, status: nextStatus };
+        const updatedItems: PrescriptionLineItem[] = Array.isArray(o.items)
+          ? o.items.map((it) => ({ ...it, status: nextStatus }))
+          : [];
+        return { ...o, status: nextStatus, items: updatedItems };
       });
       saveToStorage(STORAGE_KEYS.orders, updated);
       return updated;
