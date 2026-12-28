@@ -6,14 +6,15 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import {
   collection,
   doc,
-  getDocs,
+  onSnapshot,
   setDoc,
-  updateDoc,
+  type Unsubscribe,
 } from "firebase/firestore";
 import {
   onAuthStateChanged,
@@ -65,9 +66,48 @@ const STORAGE_KEYS = {
   role: "pashucare_role_v1",
 };
 
+// Exact case-sensitive Firestore collection names across all writes and onSnapshot listeners
+const COLLECTIONS = {
+  farmers: "farmers",
+  animals: "animals",
+  consultations: "consultations",
+  prescriptions: "prescriptions",
+  medicineOrders: "medicineOrders",
+  homeVisits: "homeVisits",
+  sosAlerts: "sosAlerts",
+} as const;
+
+interface PrescriptionDoc {
+  id: string;
+  caseId: string;
+  animalId: string;
+  farmerId: string;
+  vetNotes: string;
+  items: PrescriptionItem[];
+  followUpDate?: string | null;
+  createdAt: string;
+}
+
+interface SosAlertDoc {
+  id: string;
+  caseId: string;
+  animalId: string;
+  animalLabel?: string;
+  farmerId: string;
+  urgency: "SOS";
+  emergencyType?: EmergencyType;
+  geoLocation?: string;
+  symptomKey: DiseaseRecord["diseaseKey"];
+  symptomsSummary: string;
+  status: TriageCase["status"];
+  createdAt: string;
+}
+
 interface PashuCareContextValue {
   isHydrated: boolean;
   firebaseConnected: boolean;
+  firestoreError: string | null;
+  clearFirestoreError: () => void;
   authUser: User | null;
   role: UserRole | null;
   setRole: (role: UserRole | null) => void;
@@ -118,6 +158,7 @@ interface PashuCareContextValue {
       followUpDate?: string;
     }
   ) => Promise<void>;
+  resolveTriageCase: (caseId: string) => Promise<void>;
   createHomeVisitRequest: (params: {
     farmerId: string;
     animalId: string;
@@ -180,6 +221,39 @@ function loadFromStorage<T>(key: string, fallback: T): T {
   }
 }
 
+function saveToStorage<T>(key: string, value: T) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    try {
+      if (Array.isArray(value)) {
+        const compact = value.map((item) => {
+          if (item && typeof item === "object") {
+            const copy = { ...(item as Record<string, unknown>) };
+            if (
+              typeof copy.videoUrl === "string" &&
+              copy.videoUrl.length > 50000
+            ) {
+              delete copy.videoUrl;
+            }
+            if (
+              typeof copy.photoUrl === "string" &&
+              copy.photoUrl.length > 150000
+            ) {
+              delete copy.photoUrl;
+            }
+            return copy;
+          }
+          return item;
+        });
+        localStorage.setItem(key, JSON.stringify(compact));
+      }
+    } catch {
+      // Ignore storage quota errors in restricted environments
+    }
+  }
+}
+
 interface LegacyRawOrderItem {
   drugName?: string;
   medicine?: string;
@@ -234,32 +308,30 @@ function normalizeMedicineOrder(raw: LegacyRawOrder): MedicineOrder {
   };
 }
 
-function saveToStorage<T>(key: string, value: T) {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // If oversized base64 media exceeds localStorage quota, persist metadata without large data URIs
-    try {
-      if (Array.isArray(value)) {
-        const compact = value.map((item) => {
-          if (item && typeof item === "object") {
-            const copy = { ...(item as Record<string, unknown>) };
-            if (typeof copy.videoUrl === "string" && copy.videoUrl.length > 50000) {
-              delete copy.videoUrl;
-            }
-            if (typeof copy.photoUrl === "string" && copy.photoUrl.length > 150000) {
-              delete copy.photoUrl;
-            }
-            return copy;
-          }
-          return item;
-        });
-        localStorage.setItem(key, JSON.stringify(compact));
-      }
-    } catch {
-      // Ignore storage errors in restricted environments
-    }
+/**
+ * Strips `undefined` values (which Firestore rejects) and oversized inline data URIs (> 650 KB)
+ * so Firestore documents always stay well under the 1 MiB document limit.
+ */
+function stripForFirestore<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripForFirestore(item)) as unknown as T;
   }
+  if (value !== null && typeof value === "object") {
+    const cleaned: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined) continue;
+      if (
+        (k === "photoUrl" || k === "videoUrl") &&
+        typeof v === "string" &&
+        (v.startsWith("blob:") || v.length > 650_000)
+      ) {
+        continue;
+      }
+      cleaned[k] = stripForFirestore(v);
+    }
+    return cleaned as T;
+  }
+  return value;
 }
 
 export function PashuCareProvider({
@@ -268,6 +340,7 @@ export function PashuCareProvider({
   children: React.ReactNode;
 }) {
   const [isHydrated, setIsHydrated] = useState(false);
+  const [firestoreError, setFirestoreError] = useState<string | null>(null);
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [role, setRoleState] = useState<UserRole | null>(null);
   const [farmers, setFarmers] = useState<Farmer[]>(SEED_FARMERS);
@@ -285,33 +358,126 @@ export function PashuCareProvider({
   const [consultationDraft, setConsultationDraft] =
     useState<ConsultationDraft | null>(null);
 
-  // Hydrate state from localStorage and optionally Firestore
+  // Refs for race-free merging across consultations, prescriptions, and sosAlerts snapshots
+  const seededColsRef = useRef<Set<string>>(new Set());
+  const consultationsByIdRef = useRef<Map<string, TriageCase>>(new Map());
+  const prescriptionsByCaseRef = useRef<Map<string, PrescriptionDoc>>(
+    new Map()
+  );
+  const sosByCaseRef = useRef<Map<string, SosAlertDoc>>(new Map());
+
+  const clearFirestoreError = useCallback(() => {
+    setFirestoreError(null);
+  }, []);
+
+  const syncMergedTriageCases = useCallback(() => {
+    const mergedMap = new Map<string, TriageCase>();
+
+    for (const [id, c] of consultationsByIdRef.current.entries()) {
+      mergedMap.set(id, c);
+    }
+
+    for (const [caseId, sos] of sosByCaseRef.current.entries()) {
+      const existing = mergedMap.get(caseId);
+      if (!existing) {
+        mergedMap.set(caseId, {
+          id: caseId,
+          animalId: sos.animalId,
+          animalLabel: sos.animalLabel,
+          farmerId: sos.farmerId,
+          urgency: "SOS",
+          emergencyType: sos.emergencyType,
+          geoLocation: sos.geoLocation,
+          symptomKey: sos.symptomKey ?? "Fever",
+          symptomsSummary: sos.symptomsSummary,
+          status: sos.status ?? "Pending",
+          createdAt: sos.createdAt,
+        });
+      } else {
+        // Keep SOS status in sync if updated on sosAlerts
+        const nextStatus =
+          sos.status === "Resolved" ||
+          (sos.status === "Prescribed" && existing.status === "Pending")
+            ? sos.status
+            : existing.status;
+        mergedMap.set(caseId, {
+          ...existing,
+          status: nextStatus,
+        });
+      }
+    }
+
+    for (const [caseId, rx] of prescriptionsByCaseRef.current.entries()) {
+      const existing = mergedMap.get(caseId);
+      if (existing) {
+        mergedMap.set(caseId, {
+          ...existing,
+          status: existing.status === "Resolved" ? "Resolved" : "Prescribed",
+          vetNotes: rx.vetNotes || existing.vetNotes,
+          prescriptions:
+            rx.items && rx.items.length > 0
+              ? rx.items
+              : existing.prescriptions,
+          followUpDate: rx.followUpDate ?? existing.followUpDate,
+        });
+      } else {
+        mergedMap.set(caseId, {
+          id: caseId,
+          animalId: rx.animalId,
+          farmerId: rx.farmerId,
+          urgency: "Routine",
+          symptomKey: "Healthy",
+          symptomsSummary: rx.vetNotes || "Issued digital prescription",
+          status: "Prescribed",
+          createdAt: rx.createdAt,
+          vetNotes: rx.vetNotes,
+          prescriptions: rx.items,
+          followUpDate: rx.followUpDate ?? undefined,
+        });
+      }
+    }
+
+    const mergedList = Array.from(mergedMap.values()).sort((a, b) =>
+      (b.createdAt ?? "").localeCompare(a.createdAt ?? "")
+    );
+    setTriageCases(mergedList);
+  }, []);
+
+  const writeDocSafe = useCallback(
+    async (
+      colName: (typeof COLLECTIONS)[keyof typeof COLLECTIONS],
+      id: string,
+      payload: unknown
+    ) => {
+      if (!isFirebaseConfigured || !db) return;
+      try {
+        await setDoc(
+          doc(db, colName, id),
+          stripForFirestore(payload) as Record<string, unknown>,
+          { merge: true }
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(
+          `[PashuCare Firestore] Write failed (${colName}/${id}):`,
+          err
+        );
+        setFirestoreError(`${colName}/${id}: ${msg}`);
+      }
+    },
+    []
+  );
+
+  // Hydrate session & mount real-time onSnapshot listeners across all 7 Firestore collections.
+  // Never returns early when role or activeFarmerId changes, and unsubscribes cleanly on unmount.
   useEffect(() => {
     let cancelled = false;
+    const unsubs: Unsubscribe[] = [];
+
     (async () => {
       await Promise.resolve();
       if (cancelled) return;
 
-      const storedFarmers = loadFromStorage<Farmer[]>(
-        STORAGE_KEYS.farmers,
-        SEED_FARMERS
-      );
-      const storedAnimals = loadFromStorage<Animal[]>(
-        STORAGE_KEYS.animals,
-        SEED_ANIMALS
-      );
-      const storedTriage = loadFromStorage<TriageCase[]>(
-        STORAGE_KEYS.triage,
-        SEED_TRIAGE_CASES
-      );
-      const storedVisits = loadFromStorage<HomeVisitRequest[]>(
-        STORAGE_KEYS.visits,
-        SEED_HOME_VISITS
-      );
-      const storedOrders = loadFromStorage<LegacyRawOrder[]>(
-        STORAGE_KEYS.orders,
-        SEED_MEDICINE_ORDERS
-      );
       const storedActiveId = loadFromStorage<string>(
         STORAGE_KEYS.activeFarmerId,
         SEED_FARMERS[0].id
@@ -321,45 +487,303 @@ export function PashuCareProvider({
         null
       );
 
-      setFarmers(storedFarmers.length > 0 ? storedFarmers : SEED_FARMERS);
-      setAnimals(storedAnimals.length > 0 ? storedAnimals : SEED_ANIMALS);
-      setTriageCases(storedTriage.length > 0 ? storedTriage : SEED_TRIAGE_CASES);
-      setHomeVisits(storedVisits.length > 0 ? storedVisits : SEED_HOME_VISITS);
-      setMedicineOrders(
-        storedOrders.length > 0
-          ? storedOrders.map(normalizeMedicineOrder)
-          : SEED_MEDICINE_ORDERS
-      );
       setActiveFarmerIdState(storedActiveId || SEED_FARMERS[0].id);
       setRoleState(storedRole);
-      setIsHydrated(true);
 
-      if (isFirebaseConfigured && db) {
-        const firestore = db;
-        try {
-          const [fSnap, aSnap] = await Promise.all([
-            getDocs(collection(firestore, "farmers")),
-            getDocs(collection(firestore, "animals")),
-          ]);
-          if (cancelled) return;
-          if (!fSnap.empty) {
-            const fbFarmers = fSnap.docs.map((d) => d.data() as Farmer);
-            setFarmers(fbFarmers);
-          }
-          if (!aSnap.empty) {
-            const fbAnimals = aSnap.docs.map((d) => d.data() as Animal);
-            setAnimals(fbAnimals);
-          }
-        } catch {
-          // Keep seeded/local data if Firestore rules or network fail
-        }
+      // In Demo Sandbox mode (no Firebase env vars), hydrate collections from localStorage.
+      // In Cloud Live mode, Firestore is the single source of truth via onSnapshot (no localStorage fallback).
+      if (!isFirebaseConfigured || !db) {
+        const storedFarmers = loadFromStorage<Farmer[]>(
+          STORAGE_KEYS.farmers,
+          SEED_FARMERS
+        );
+        const storedAnimals = loadFromStorage<Animal[]>(
+          STORAGE_KEYS.animals,
+          SEED_ANIMALS
+        );
+        const storedTriage = loadFromStorage<TriageCase[]>(
+          STORAGE_KEYS.triage,
+          SEED_TRIAGE_CASES
+        );
+        const storedVisits = loadFromStorage<HomeVisitRequest[]>(
+          STORAGE_KEYS.visits,
+          SEED_HOME_VISITS
+        );
+        const storedOrders = loadFromStorage<LegacyRawOrder[]>(
+          STORAGE_KEYS.orders,
+          SEED_MEDICINE_ORDERS
+        );
+
+        setFarmers(storedFarmers.length > 0 ? storedFarmers : SEED_FARMERS);
+        setAnimals(storedAnimals.length > 0 ? storedAnimals : SEED_ANIMALS);
+        setTriageCases(
+          storedTriage.length > 0 ? storedTriage : SEED_TRIAGE_CASES
+        );
+        setHomeVisits(
+          storedVisits.length > 0 ? storedVisits : SEED_HOME_VISITS
+        );
+        setMedicineOrders(
+          storedOrders.length > 0
+            ? storedOrders.map(normalizeMedicineOrder)
+            : SEED_MEDICINE_ORDERS
+        );
+        setIsHydrated(true);
+        return;
       }
+
+      setIsHydrated(true);
+      const firestore = db;
+
+      const seedCollectionIfEmpty = async <T extends { id: string }>(
+        colName: (typeof COLLECTIONS)[keyof typeof COLLECTIONS],
+        items: T[]
+      ) => {
+        if (seededColsRef.current.has(colName)) return;
+        seededColsRef.current.add(colName);
+        try {
+          await Promise.all(
+            items.map((item) =>
+              setDoc(
+                doc(firestore, colName, item.id),
+                stripForFirestore(item) as Record<string, unknown>,
+                { merge: true }
+              )
+            )
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.error(
+            `[PashuCare Firestore] Initial seed failed (${colName}):`,
+            err
+          );
+          setFirestoreError(`${colName} seed: ${msg}`);
+        }
+      };
+
+      const onListenerError = (colName: string) => (err: Error) => {
+        console.error(
+          `[PashuCare Firestore] onSnapshot error (${colName}):`,
+          err
+        );
+        setFirestoreError(`${colName} listener: ${err.message}`);
+      };
+
+      // 1. farmers
+      unsubs.push(
+        onSnapshot(
+          collection(firestore, COLLECTIONS.farmers),
+          (snap) => {
+            if (cancelled) return;
+            if (snap.empty) {
+              void seedCollectionIfEmpty(COLLECTIONS.farmers, SEED_FARMERS);
+              return;
+            }
+            const list = snap.docs
+              .map((d) => {
+                const data = d.data() as Farmer;
+                return { ...data, id: data.id || d.id };
+              })
+              .sort((a, b) =>
+                (b.createdAt ?? "").localeCompare(a.createdAt ?? "")
+              );
+            setFarmers(list);
+          },
+          onListenerError(COLLECTIONS.farmers)
+        )
+      );
+
+      // 2. animals
+      unsubs.push(
+        onSnapshot(
+          collection(firestore, COLLECTIONS.animals),
+          (snap) => {
+            if (cancelled) return;
+            if (snap.empty) {
+              void seedCollectionIfEmpty(COLLECTIONS.animals, SEED_ANIMALS);
+              return;
+            }
+            const list = snap.docs
+              .map((d) => {
+                const data = d.data() as Animal;
+                return { ...data, id: data.id || d.id };
+              })
+              .sort((a, b) =>
+                (b.createdAt ?? "").localeCompare(a.createdAt ?? "")
+              );
+            setAnimals(list);
+          },
+          onListenerError(COLLECTIONS.animals)
+        )
+      );
+
+      // 3. consultations
+      unsubs.push(
+        onSnapshot(
+          collection(firestore, COLLECTIONS.consultations),
+          (snap) => {
+            if (cancelled) return;
+            if (snap.empty) {
+              void seedCollectionIfEmpty(
+                COLLECTIONS.consultations,
+                SEED_TRIAGE_CASES
+              );
+              return;
+            }
+            const nextMap = new Map<string, TriageCase>();
+            for (const d of snap.docs) {
+              const data = d.data() as TriageCase;
+              const id = data.id || d.id;
+              nextMap.set(id, { ...data, id });
+            }
+            consultationsByIdRef.current = nextMap;
+            syncMergedTriageCases();
+          },
+          onListenerError(COLLECTIONS.consultations)
+        )
+      );
+
+      // 4. prescriptions
+      unsubs.push(
+        onSnapshot(
+          collection(firestore, COLLECTIONS.prescriptions),
+          (snap) => {
+            if (cancelled) return;
+            if (snap.empty) {
+              const seedRx: PrescriptionDoc[] = SEED_TRIAGE_CASES.filter(
+                (c) => c.prescriptions && c.prescriptions.length > 0
+              ).map((c) => ({
+                id: c.id,
+                caseId: c.id,
+                animalId: c.animalId,
+                farmerId: c.farmerId,
+                vetNotes: c.vetNotes ?? "",
+                items: c.prescriptions ?? [],
+                followUpDate: c.followUpDate ?? null,
+                createdAt: c.createdAt,
+              }));
+              if (seedRx.length > 0) {
+                void seedCollectionIfEmpty(COLLECTIONS.prescriptions, seedRx);
+              }
+              return;
+            }
+            const nextMap = new Map<string, PrescriptionDoc>();
+            for (const d of snap.docs) {
+              const rx = d.data() as PrescriptionDoc;
+              const caseId = rx.caseId || rx.id || d.id;
+              nextMap.set(caseId, { ...rx, id: rx.id || d.id, caseId });
+            }
+            prescriptionsByCaseRef.current = nextMap;
+            syncMergedTriageCases();
+          },
+          onListenerError(COLLECTIONS.prescriptions)
+        )
+      );
+
+      // 5. medicineOrders
+      unsubs.push(
+        onSnapshot(
+          collection(firestore, COLLECTIONS.medicineOrders),
+          (snap) => {
+            if (cancelled) return;
+            if (snap.empty) {
+              void seedCollectionIfEmpty(
+                COLLECTIONS.medicineOrders,
+                SEED_MEDICINE_ORDERS
+              );
+              return;
+            }
+            const list = snap.docs
+              .map((d) =>
+                normalizeMedicineOrder({
+                  ...(d.data() as LegacyRawOrder),
+                  id: (d.data() as LegacyRawOrder).id || d.id,
+                })
+              )
+              .sort((a, b) =>
+                (b.createdAt ?? "").localeCompare(a.createdAt ?? "")
+              );
+            setMedicineOrders(list);
+          },
+          onListenerError(COLLECTIONS.medicineOrders)
+        )
+      );
+
+      // 6. homeVisits
+      unsubs.push(
+        onSnapshot(
+          collection(firestore, COLLECTIONS.homeVisits),
+          (snap) => {
+            if (cancelled) return;
+            if (snap.empty) {
+              void seedCollectionIfEmpty(
+                COLLECTIONS.homeVisits,
+                SEED_HOME_VISITS
+              );
+              return;
+            }
+            const list = snap.docs
+              .map((d) => {
+                const data = d.data() as HomeVisitRequest;
+                return { ...data, id: data.id || d.id };
+              })
+              .sort((a, b) =>
+                (b.requestedDate ?? "").localeCompare(a.requestedDate ?? "")
+              );
+            setHomeVisits(list);
+          },
+          onListenerError(COLLECTIONS.homeVisits)
+        )
+      );
+
+      // 7. sosAlerts
+      unsubs.push(
+        onSnapshot(
+          collection(firestore, COLLECTIONS.sosAlerts),
+          (snap) => {
+            if (cancelled) return;
+            if (snap.empty) {
+              const seedSos: SosAlertDoc[] = SEED_TRIAGE_CASES.filter(
+                (c) => c.urgency === "SOS"
+              ).map((c) => ({
+                id: c.id,
+                caseId: c.id,
+                animalId: c.animalId,
+                animalLabel: c.animalLabel,
+                farmerId: c.farmerId,
+                urgency: "SOS",
+                emergencyType: c.emergencyType,
+                geoLocation: c.geoLocation,
+                symptomKey: c.symptomKey,
+                symptomsSummary: c.symptomsSummary,
+                status: c.status,
+                createdAt: c.createdAt,
+              }));
+              if (seedSos.length > 0) {
+                void seedCollectionIfEmpty(COLLECTIONS.sosAlerts, seedSos);
+              }
+              return;
+            }
+            const nextMap = new Map<string, SosAlertDoc>();
+            for (const d of snap.docs) {
+              const alert = d.data() as SosAlertDoc;
+              const caseId = alert.caseId || alert.id || d.id;
+              nextMap.set(caseId, { ...alert, id: alert.id || d.id, caseId });
+            }
+            sosByCaseRef.current = nextMap;
+            syncMergedTriageCases();
+          },
+          onListenerError(COLLECTIONS.sosAlerts)
+        )
+      );
     })();
 
     return () => {
       cancelled = true;
+      for (const unsub of unsubs) {
+        unsub();
+      }
     };
-  }, []);
+  }, [syncMergedTriageCases]);
 
   useEffect(() => {
     if (!isFirebaseConfigured || !auth) return;
@@ -388,26 +812,20 @@ export function PashuCareProvider({
         id: `farmer-${Date.now()}`,
         createdAt: new Date().toISOString(),
       };
-      setFarmers((prev) => {
-        const updated = [newFarmer, ...prev];
+      const updated = [newFarmer, ...farmers];
+      setFarmers(updated);
+      if (!isFirebaseConfigured) {
         saveToStorage(STORAGE_KEYS.farmers, updated);
-        return updated;
-      });
+      }
       setActiveFarmerIdState(newFarmer.id);
       setCartItems([]);
       saveToStorage(STORAGE_KEYS.activeFarmerId, newFarmer.id);
       setRole("farmer");
 
-      if (isFirebaseConfigured && db) {
-        try {
-          await setDoc(doc(db, "farmers", newFarmer.id), newFarmer);
-        } catch {
-          // Local persistence still succeeded
-        }
-      }
+      await writeDocSafe(COLLECTIONS.farmers, newFarmer.id, newFarmer);
       return newFarmer;
     },
-    [setRole]
+    [farmers, setRole, writeDocSafe]
   );
 
   const addAnimal = useCallback(
@@ -417,88 +835,68 @@ export function PashuCareProvider({
         id: `animal-${Date.now()}`,
         createdAt: new Date().toISOString(),
       };
-      setAnimals((prev) => {
-        const updated = [newAnimal, ...prev];
+      const updated = [newAnimal, ...animals];
+      setAnimals(updated);
+      if (!isFirebaseConfigured) {
         saveToStorage(STORAGE_KEYS.animals, updated);
-        return updated;
-      });
-
-      if (isFirebaseConfigured && db) {
-        try {
-          await setDoc(doc(db, "animals", newAnimal.id), newAnimal);
-        } catch {
-          // Local persistence still succeeded
-        }
       }
+
+      await writeDocSafe(COLLECTIONS.animals, newAnimal.id, newAnimal);
       return newAnimal;
     },
-    []
+    [animals, writeDocSafe]
   );
 
   const addVaccination = useCallback(
     async (animalId: string, record: Omit<VaccinationRecord, "id">) => {
+      const existing = animals.find((a) => a.id === animalId);
+      if (!existing) return;
+
       const nextRec: VaccinationRecord = {
         ...record,
         id: `vac-${Date.now()}`,
       };
-      let updatedAnimal: Animal | undefined;
-      setAnimals((prev) => {
-        const updated = prev.map((a) => {
-          if (a.id !== animalId) return a;
-          updatedAnimal = {
-            ...a,
-            vaccinations: [nextRec, ...a.vaccinations],
-          };
-          return updatedAnimal;
-        });
-        saveToStorage(STORAGE_KEYS.animals, updated);
-        return updated;
-      });
-
-      if (isFirebaseConfigured && db && updatedAnimal) {
-        try {
-          await updateDoc(doc(db, "animals", animalId), {
-            vaccinations: updatedAnimal.vaccinations,
-          });
-        } catch {
-          // Ignore Firestore error in demo
-        }
+      const updatedAnimal: Animal = {
+        ...existing,
+        vaccinations: [nextRec, ...existing.vaccinations],
+      };
+      const updatedList = animals.map((a) =>
+        a.id === animalId ? updatedAnimal : a
+      );
+      setAnimals(updatedList);
+      if (!isFirebaseConfigured) {
+        saveToStorage(STORAGE_KEYS.animals, updatedList);
       }
+
+      await writeDocSafe(COLLECTIONS.animals, animalId, updatedAnimal);
     },
-    []
+    [animals, writeDocSafe]
   );
 
   const addDiseaseRecord = useCallback(
     async (animalId: string, record: Omit<DiseaseRecord, "id">) => {
+      const existing = animals.find((a) => a.id === animalId);
+      if (!existing) return;
+
       const nextRec: DiseaseRecord = {
         ...record,
         id: `dis-${Date.now()}`,
       };
-      let updatedAnimal: Animal | undefined;
-      setAnimals((prev) => {
-        const updated = prev.map((a) => {
-          if (a.id !== animalId) return a;
-          updatedAnimal = {
-            ...a,
-            previousDiseases: [nextRec, ...a.previousDiseases],
-          };
-          return updatedAnimal;
-        });
-        saveToStorage(STORAGE_KEYS.animals, updated);
-        return updated;
-      });
-
-      if (isFirebaseConfigured && db && updatedAnimal) {
-        try {
-          await updateDoc(doc(db, "animals", animalId), {
-            previousDiseases: updatedAnimal.previousDiseases,
-          });
-        } catch {
-          // Ignore Firestore error in demo
-        }
+      const updatedAnimal: Animal = {
+        ...existing,
+        previousDiseases: [nextRec, ...existing.previousDiseases],
+      };
+      const updatedList = animals.map((a) =>
+        a.id === animalId ? updatedAnimal : a
+      );
+      setAnimals(updatedList);
+      if (!isFirebaseConfigured) {
+        saveToStorage(STORAGE_KEYS.animals, updatedList);
       }
+
+      await writeDocSafe(COLLECTIONS.animals, animalId, updatedAnimal);
     },
-    []
+    [animals, writeDocSafe]
   );
 
   const createTriageCase = useCallback(
@@ -538,14 +936,17 @@ export function PashuCareProvider({
         status: "Pending",
         createdAt: new Date().toISOString(),
       };
-      setTriageCases((prev) => {
-        const updated = [newCase, ...prev];
-        saveToStorage(STORAGE_KEYS.triage, updated);
-        return updated;
-      });
 
+      consultationsByIdRef.current.set(newCase.id, newCase);
+      const updatedCases = [newCase, ...triageCases];
+      setTriageCases(updatedCases);
+      if (!isFirebaseConfigured) {
+        saveToStorage(STORAGE_KEYS.triage, updatedCases);
+      }
+
+      let newVisit: HomeVisitRequest | null = null;
       if (params.urgency === "SOS") {
-        const newVisit: HomeVisitRequest = {
+        newVisit = {
           id: `visit-${Date.now()}`,
           farmerId: params.farmerId,
           animalId: params.animalId,
@@ -558,24 +959,42 @@ export function PashuCareProvider({
             : "",
           status: "Requested",
         };
-        setHomeVisits((prev) => {
-          const updated = [newVisit, ...prev];
-          saveToStorage(STORAGE_KEYS.visits, updated);
-          return updated;
-        });
-      }
-
-      if (isFirebaseConfigured && db) {
-        try {
-          await setDoc(doc(db, "consultations", newCase.id), newCase);
-        } catch {
-          // Ignore
+        const updatedVisits = [newVisit, ...homeVisits];
+        setHomeVisits(updatedVisits);
+        if (!isFirebaseConfigured) {
+          saveToStorage(STORAGE_KEYS.visits, updatedVisits);
         }
       }
 
+      const writes: Promise<void>[] = [
+        writeDocSafe(COLLECTIONS.consultations, newCase.id, newCase),
+      ];
+      if (newVisit) {
+        writes.push(writeDocSafe(COLLECTIONS.homeVisits, newVisit.id, newVisit));
+      }
+      if (params.urgency === "SOS") {
+        const sosDoc: SosAlertDoc = {
+          id: newCase.id,
+          caseId: newCase.id,
+          animalId: newCase.animalId,
+          animalLabel: newCase.animalLabel,
+          farmerId: newCase.farmerId,
+          urgency: "SOS",
+          emergencyType: newCase.emergencyType,
+          geoLocation: newCase.geoLocation,
+          symptomKey: newCase.symptomKey,
+          symptomsSummary: newCase.symptomsSummary,
+          status: newCase.status,
+          createdAt: newCase.createdAt,
+        };
+        sosByCaseRef.current.set(newCase.id, sosDoc);
+        writes.push(writeDocSafe(COLLECTIONS.sosAlerts, sosDoc.id, sosDoc));
+      }
+      await Promise.all(writes);
+
       return newCase;
     },
-    [farmers]
+    [farmers, homeVisits, triageCases, writeDocSafe]
   );
 
   const addConsultationMessage = useCallback(
@@ -584,6 +1003,9 @@ export function PashuCareProvider({
       params: { senderRole: UserRole; senderName: string; text: string }
     ) => {
       if (!params.text.trim()) return;
+      const existing = triageCases.find((c) => c.id === caseId);
+      if (!existing) return;
+
       const msg: ConsultationMessage = {
         id: `msg-${Date.now()}`,
         senderRole: params.senderRole,
@@ -591,24 +1013,53 @@ export function PashuCareProvider({
         text: params.text.trim(),
         createdAt: new Date().toISOString(),
       };
-      setTriageCases((prev) => {
-        const updated = prev.map((c) =>
-          c.id === caseId
-            ? {
-                ...c,
-                status:
-                  c.status === "Pending" && params.senderRole === "veterinarian"
-                    ? ("InReview" as const)
-                    : c.status,
-                messages: [...(c.messages ?? []), msg],
-              }
-            : c
-        );
-        saveToStorage(STORAGE_KEYS.triage, updated);
-        return updated;
-      });
+      const nextStatus =
+        existing.status === "Pending" && params.senderRole === "veterinarian"
+          ? ("InReview" as const)
+          : existing.status;
+
+      const updatedCase: TriageCase = {
+        ...existing,
+        status: nextStatus,
+        messages: [...(existing.messages ?? []), msg],
+      };
+
+      consultationsByIdRef.current.set(caseId, updatedCase);
+      const updatedList = triageCases.map((c) =>
+        c.id === caseId ? updatedCase : c
+      );
+      setTriageCases(updatedList);
+      if (!isFirebaseConfigured) {
+        saveToStorage(STORAGE_KEYS.triage, updatedList);
+      }
+
+      const writes: Promise<void>[] = [
+        writeDocSafe(COLLECTIONS.consultations, caseId, updatedCase),
+      ];
+      if (updatedCase.urgency === "SOS") {
+        const existingSos = sosByCaseRef.current.get(caseId);
+        const sosPayload: SosAlertDoc = {
+          ...(existingSos ?? {
+            id: caseId,
+            caseId,
+            animalId: updatedCase.animalId,
+            animalLabel: updatedCase.animalLabel,
+            farmerId: updatedCase.farmerId,
+            urgency: "SOS" as const,
+            emergencyType: updatedCase.emergencyType,
+            geoLocation: updatedCase.geoLocation,
+            symptomKey: updatedCase.symptomKey,
+            symptomsSummary: updatedCase.symptomsSummary,
+            createdAt: updatedCase.createdAt,
+          }),
+          status: nextStatus,
+        };
+        sosByCaseRef.current.set(caseId, sosPayload);
+        writes.push(writeDocSafe(COLLECTIONS.sosAlerts, caseId, sosPayload));
+      }
+      await Promise.all(writes);
     },
-    []
+    [triageCases, writeDocSafe]
   );
 
   const replyToTriageCase = useCallback(
@@ -620,6 +1071,9 @@ export function PashuCareProvider({
         followUpDate?: string;
       }
     ) => {
+      const existing = triageCases.find((c) => c.id === caseId);
+      if (!existing) return;
+
       const rxSummary =
         params.prescriptions.length > 0
           ? ` Issued Rx (${params.prescriptions
@@ -634,37 +1088,116 @@ export function PashuCareProvider({
         createdAt: new Date().toISOString(),
       };
 
-      setTriageCases((prev) => {
-        const updated = prev.map((c) =>
-          c.id === caseId
-            ? {
-                ...c,
-                status: "Prescribed" as const,
-                vetNotes: params.vetNotes,
-                prescriptions: params.prescriptions,
-                followUpDate: params.followUpDate,
-                messages: [...(c.messages ?? []), vetMsg],
-              }
-            : c
-        );
-        saveToStorage(STORAGE_KEYS.triage, updated);
-        return updated;
-      });
+      const updatedCase: TriageCase = {
+        ...existing,
+        status: "Prescribed",
+        vetNotes: params.vetNotes,
+        prescriptions: params.prescriptions,
+        followUpDate: params.followUpDate,
+        messages: [...(existing.messages ?? []), vetMsg],
+      };
 
-      if (isFirebaseConfigured && db) {
-        try {
-          await updateDoc(doc(db, "consultations", caseId), {
-            status: "Prescribed",
-            vetNotes: params.vetNotes,
-            prescriptions: params.prescriptions,
-            followUpDate: params.followUpDate ?? null,
-          });
-        } catch {
-          // Ignore
-        }
+      const rxDoc: PrescriptionDoc = {
+        id: caseId,
+        caseId,
+        animalId: existing.animalId,
+        farmerId: existing.farmerId,
+        vetNotes: params.vetNotes,
+        items: params.prescriptions,
+        followUpDate: params.followUpDate ?? null,
+        createdAt: new Date().toISOString(),
+      };
+
+      consultationsByIdRef.current.set(caseId, updatedCase);
+      prescriptionsByCaseRef.current.set(caseId, rxDoc);
+
+      const updatedList = triageCases.map((c) =>
+        c.id === caseId ? updatedCase : c
+      );
+      setTriageCases(updatedList);
+      if (!isFirebaseConfigured) {
+        saveToStorage(STORAGE_KEYS.triage, updatedList);
       }
+
+      // Always write the full merged document preserving farmerId, animalId, messages, and status
+      const writes: Promise<void>[] = [
+        writeDocSafe(COLLECTIONS.consultations, caseId, updatedCase),
+        writeDocSafe(COLLECTIONS.prescriptions, caseId, rxDoc),
+      ];
+
+      if (existing.urgency === "SOS") {
+        const existingSos = sosByCaseRef.current.get(caseId);
+        const sosPayload: SosAlertDoc = {
+          ...(existingSos ?? {
+            id: caseId,
+            caseId,
+            animalId: existing.animalId,
+            animalLabel: existing.animalLabel,
+            farmerId: existing.farmerId,
+            urgency: "SOS" as const,
+            emergencyType: existing.emergencyType,
+            geoLocation: existing.geoLocation,
+            symptomKey: existing.symptomKey,
+            symptomsSummary: existing.symptomsSummary,
+            createdAt: existing.createdAt,
+          }),
+          status: "Prescribed",
+        };
+        sosByCaseRef.current.set(caseId, sosPayload);
+        writes.push(writeDocSafe(COLLECTIONS.sosAlerts, caseId, sosPayload));
+      }
+
+      await Promise.all(writes);
     },
-    []
+    [triageCases, writeDocSafe]
+  );
+
+  const resolveTriageCase = useCallback(
+    async (caseId: string) => {
+      const existing = triageCases.find((c) => c.id === caseId);
+      if (!existing) return;
+
+      const updatedCase: TriageCase = {
+        ...existing,
+        status: "Resolved",
+      };
+
+      consultationsByIdRef.current.set(caseId, updatedCase);
+      const updatedList = triageCases.map((c) =>
+        c.id === caseId ? updatedCase : c
+      );
+      setTriageCases(updatedList);
+      if (!isFirebaseConfigured) {
+        saveToStorage(STORAGE_KEYS.triage, updatedList);
+      }
+
+      const writes: Promise<void>[] = [
+        writeDocSafe(COLLECTIONS.consultations, caseId, updatedCase),
+      ];
+      if (existing.urgency === "SOS") {
+        const existingSos = sosByCaseRef.current.get(caseId);
+        const sosPayload: SosAlertDoc = {
+          ...(existingSos ?? {
+            id: caseId,
+            caseId,
+            animalId: existing.animalId,
+            animalLabel: existing.animalLabel,
+            farmerId: existing.farmerId,
+            urgency: "SOS" as const,
+            emergencyType: existing.emergencyType,
+            geoLocation: existing.geoLocation,
+            symptomKey: existing.symptomKey,
+            symptomsSummary: existing.symptomsSummary,
+            createdAt: existing.createdAt,
+          }),
+          status: "Resolved",
+        };
+        sosByCaseRef.current.set(caseId, sosPayload);
+        writes.push(writeDocSafe(COLLECTIONS.sosAlerts, caseId, sosPayload));
+      }
+      await Promise.all(writes);
+    },
+    [triageCases, writeDocSafe]
   );
 
   const createHomeVisitRequest = useCallback(
@@ -688,21 +1221,16 @@ export function PashuCareProvider({
         villageLandmark: params.villageLandmark,
         status: "Requested",
       };
-      setHomeVisits((prev) => {
-        const updated = [newVisit, ...prev];
+      const updated = [newVisit, ...homeVisits];
+      setHomeVisits(updated);
+      if (!isFirebaseConfigured) {
         saveToStorage(STORAGE_KEYS.visits, updated);
-        return updated;
-      });
-      if (isFirebaseConfigured && db) {
-        try {
-          await setDoc(doc(db, "homeVisits", newVisit.id), newVisit);
-        } catch {
-          // Ignore
-        }
       }
+
+      await writeDocSafe(COLLECTIONS.homeVisits, newVisit.id, newVisit);
       return newVisit;
     },
-    []
+    [homeVisits, writeDocSafe]
   );
 
   const updateHomeVisit = useCallback(
@@ -715,15 +1243,25 @@ export function PashuCareProvider({
         >
       >
     ) => {
-      setHomeVisits((prev) => {
-        const updated = prev.map((v) =>
-          v.id === visitId ? { ...v, ...updates } : v
-        );
-        saveToStorage(STORAGE_KEYS.visits, updated);
-        return updated;
-      });
+      const existing = homeVisits.find((v) => v.id === visitId);
+      if (!existing) return;
+
+      // Always write the full merged HomeVisitRequest so farmerId & animalId are never lost
+      const updatedVisit: HomeVisitRequest = {
+        ...existing,
+        ...updates,
+      };
+      const updatedList = homeVisits.map((v) =>
+        v.id === visitId ? updatedVisit : v
+      );
+      setHomeVisits(updatedList);
+      if (!isFirebaseConfigured) {
+        saveToStorage(STORAGE_KEYS.visits, updatedList);
+      }
+
+      await writeDocSafe(COLLECTIONS.homeVisits, visitId, updatedVisit);
     },
-    []
+    [homeVisits, writeDocSafe]
   );
 
   const updateHomeVisitStatus = useCallback(
@@ -798,46 +1336,60 @@ export function PashuCareProvider({
         status: initialStatus,
         createdAt: new Date().toISOString(),
       };
-      setMedicineOrders((prev) => {
-        const updated = [newOrder, ...prev];
+      const updated = [newOrder, ...medicineOrders];
+      setMedicineOrders(updated);
+      if (!isFirebaseConfigured) {
         saveToStorage(STORAGE_KEYS.orders, updated);
-        return updated;
-      });
+      }
       if (!params.itemsOverride) {
         setCartItems([]);
       }
+
+      await writeDocSafe(COLLECTIONS.medicineOrders, newOrder.id, newOrder);
       return newOrder;
     },
-    [cartItems]
+    [cartItems, medicineOrders, writeDocSafe]
   );
 
-  const advanceOrderStatus = useCallback(async (orderId: string) => {
-    const sequence: OrderStatus[] = [
-      "Prescribed",
-      "Packed at Vet Pharmacy",
-      "Out for Village Delivery",
-      "Delivered",
-    ];
-    setMedicineOrders((prev) => {
-      const updated = prev.map((o) => {
-        if (o.id !== orderId) return o;
-        const idx = sequence.indexOf(o.status);
-        const nextStatus =
-          idx >= 0 && idx < sequence.length - 1 ? sequence[idx + 1] : o.status;
-        const updatedItems: PrescriptionLineItem[] = Array.isArray(o.items)
-          ? o.items.map((it) => ({ ...it, status: nextStatus }))
-          : [];
-        return { ...o, status: nextStatus, items: updatedItems };
-      });
-      saveToStorage(STORAGE_KEYS.orders, updated);
-      return updated;
-    });
-  }, []);
+  const advanceOrderStatus = useCallback(
+    async (orderId: string) => {
+      const sequence: OrderStatus[] = [
+        "Prescribed",
+        "Packed at Vet Pharmacy",
+        "Out for Village Delivery",
+        "Delivered",
+      ];
+      const existing = medicineOrders.find((o) => o.id === orderId);
+      if (!existing) return;
+
+      const idx = sequence.indexOf(existing.status);
+      const nextStatus =
+        idx >= 0 && idx < sequence.length - 1 ? sequence[idx + 1] : existing.status;
+      const updatedItems: PrescriptionLineItem[] = Array.isArray(existing.items)
+        ? existing.items.map((it) => ({ ...it, status: nextStatus }))
+        : [];
+      const updatedOrder: MedicineOrder = {
+        ...existing,
+        status: nextStatus,
+        items: updatedItems,
+      };
+
+      const updatedList = medicineOrders.map((o) =>
+        o.id === orderId ? updatedOrder : o
+      );
+      setMedicineOrders(updatedList);
+      if (!isFirebaseConfigured) {
+        saveToStorage(STORAGE_KEYS.orders, updatedList);
+      }
+
+      await writeDocSafe(COLLECTIONS.medicineOrders, orderId, updatedOrder);
+    },
+    [medicineOrders, writeDocSafe]
+  );
 
   const signInFirebase = useCallback(
     async (email: string, password: string) => {
       if (!isFirebaseConfigured || !auth) {
-        // Fallback demo sign-in
         setRole("farmer");
         return;
       }
@@ -893,103 +1445,138 @@ export function PashuCareProvider({
     setCartItems([]);
     setConsultationDraft(null);
     setActiveFarmerIdState(SEED_FARMERS[0].id);
-    saveToStorage(STORAGE_KEYS.farmers, SEED_FARMERS);
-    saveToStorage(STORAGE_KEYS.animals, SEED_ANIMALS);
-    saveToStorage(STORAGE_KEYS.triage, SEED_TRIAGE_CASES);
-    saveToStorage(STORAGE_KEYS.visits, SEED_HOME_VISITS);
-    saveToStorage(STORAGE_KEYS.orders, SEED_MEDICINE_ORDERS);
     saveToStorage(STORAGE_KEYS.activeFarmerId, SEED_FARMERS[0].id);
-  }, []);
+
+    if (!isFirebaseConfigured) {
+      saveToStorage(STORAGE_KEYS.farmers, SEED_FARMERS);
+      saveToStorage(STORAGE_KEYS.animals, SEED_ANIMALS);
+      saveToStorage(STORAGE_KEYS.triage, SEED_TRIAGE_CASES);
+      saveToStorage(STORAGE_KEYS.visits, SEED_HOME_VISITS);
+      saveToStorage(STORAGE_KEYS.orders, SEED_MEDICINE_ORDERS);
+      return;
+    }
+
+    const seedRx: PrescriptionDoc[] = SEED_TRIAGE_CASES.filter(
+      (c) => c.prescriptions && c.prescriptions.length > 0
+    ).map((c) => ({
+      id: c.id,
+      caseId: c.id,
+      animalId: c.animalId,
+      farmerId: c.farmerId,
+      vetNotes: c.vetNotes ?? "",
+      items: c.prescriptions ?? [],
+      followUpDate: c.followUpDate ?? null,
+      createdAt: c.createdAt,
+    }));
+    const seedSos: SosAlertDoc[] = SEED_TRIAGE_CASES.filter(
+      (c) => c.urgency === "SOS"
+    ).map((c) => ({
+      id: c.id,
+      caseId: c.id,
+      animalId: c.animalId,
+      animalLabel: c.animalLabel,
+      farmerId: c.farmerId,
+      urgency: "SOS",
+      emergencyType: c.emergencyType,
+      geoLocation: c.geoLocation,
+      symptomKey: c.symptomKey,
+      symptomsSummary: c.symptomsSummary,
+      status: c.status,
+      createdAt: c.createdAt,
+    }));
+
+    const seedAll = [
+      ...SEED_FARMERS.map((f) => writeDocSafe(COLLECTIONS.farmers, f.id, f)),
+      ...SEED_ANIMALS.map((a) => writeDocSafe(COLLECTIONS.animals, a.id, a)),
+      ...SEED_TRIAGE_CASES.map((c) =>
+        writeDocSafe(COLLECTIONS.consultations, c.id, c)
+      ),
+      ...seedRx.map((r) => writeDocSafe(COLLECTIONS.prescriptions, r.id, r)),
+      ...SEED_MEDICINE_ORDERS.map((o) =>
+        writeDocSafe(COLLECTIONS.medicineOrders, o.id, o)
+      ),
+      ...SEED_HOME_VISITS.map((v) =>
+        writeDocSafe(COLLECTIONS.homeVisits, v.id, v)
+      ),
+      ...seedSos.map((s) => writeDocSafe(COLLECTIONS.sosAlerts, s.id, s)),
+    ];
+    void Promise.all(seedAll);
+  }, [writeDocSafe]);
 
   const completeScheduleTask = useCallback(
     async (animalId: string, taskType: ScheduleTaskType) => {
+      const existing = animals.find((a) => a.id === animalId);
+      if (!existing) return;
+
       const today = getTodayDateString();
-      let updatedAnimal: Animal | undefined;
+      let updatedAnimal: Animal;
 
-      setAnimals((prev) => {
-        const updated = prev.map((a) => {
-          if (a.id !== animalId) return a;
-
-          if (taskType === "FMD" || taskType === "HS_BQ") {
-            const months = taskType === "FMD" ? 6 : 12;
-            const vacRec: VaccinationRecord = {
-              id: `vac-${Date.now()}`,
-              vaccineName: getTaskVaccineName(taskType),
-              dateAdministered: today,
-              nextDueDate: addMonthsToDate(today, months),
-              administeredBy: "Completed via PashuCare Schedule",
-            };
-            updatedAnimal = {
-              ...a,
-              vaccinations: [vacRec, ...a.vaccinations],
-            };
-            return updatedAnimal;
-          }
-
-          if (taskType === "Deworming") {
-            updatedAnimal = {
-              ...a,
-              lastDewormingDate: today,
-            };
-            return updatedAnimal;
-          }
-
-          if (taskType === "HeatCycle") {
-            updatedAnimal = {
-              ...a,
-              lastAiDate: today,
-              pregnancyChecked: false,
-            };
-            return updatedAnimal;
-          }
-
-          // PregnancyCheck
-          updatedAnimal = {
-            ...a,
-            pregnancyChecked: true,
-          };
-          return updatedAnimal;
-        });
-
-        saveToStorage(STORAGE_KEYS.animals, updated);
-        return updated;
-      });
-
-      if (isFirebaseConfigured && db && updatedAnimal) {
-        try {
-          await setDoc(doc(db, "animals", animalId), updatedAnimal);
-        } catch {
-          // Local persistence succeeded
-        }
-      }
-    },
-    []
-  );
-
-  const logBreedingAi = useCallback(async (animalId: string, aiDate: string) => {
-    let updatedAnimal: Animal | undefined;
-    setAnimals((prev) => {
-      const updated = prev.map((a) => {
-        if (a.id !== animalId) return a;
+      if (taskType === "FMD" || taskType === "HS_BQ") {
+        const months = taskType === "FMD" ? 6 : 12;
+        const vacRec: VaccinationRecord = {
+          id: `vac-${Date.now()}`,
+          vaccineName: getTaskVaccineName(taskType),
+          dateAdministered: today,
+          nextDueDate: addMonthsToDate(today, months),
+          administeredBy: "Completed via PashuCare Schedule",
+        };
         updatedAnimal = {
-          ...a,
-          lastAiDate: aiDate,
+          ...existing,
+          vaccinations: [vacRec, ...existing.vaccinations],
+        };
+      } else if (taskType === "Deworming") {
+        updatedAnimal = {
+          ...existing,
+          lastDewormingDate: today,
+        };
+      } else if (taskType === "HeatCycle") {
+        updatedAnimal = {
+          ...existing,
+          lastAiDate: today,
           pregnancyChecked: false,
         };
-        return updatedAnimal;
-      });
-      saveToStorage(STORAGE_KEYS.animals, updated);
-      return updated;
-    });
-
-    if (isFirebaseConfigured && db && updatedAnimal) {
-      try {
-        await setDoc(doc(db, "animals", animalId), updatedAnimal);
-      } catch {
-        // Local persistence succeeded
+      } else {
+        updatedAnimal = {
+          ...existing,
+          pregnancyChecked: true,
+        };
       }
-    }
-  }, []);
+
+      const updatedList = animals.map((a) =>
+        a.id === animalId ? updatedAnimal : a
+      );
+      setAnimals(updatedList);
+      if (!isFirebaseConfigured) {
+        saveToStorage(STORAGE_KEYS.animals, updatedList);
+      }
+
+      await writeDocSafe(COLLECTIONS.animals, animalId, updatedAnimal);
+    },
+    [animals, writeDocSafe]
+  );
+
+  const logBreedingAi = useCallback(
+    async (animalId: string, aiDate: string) => {
+      const existing = animals.find((a) => a.id === animalId);
+      if (!existing) return;
+
+      const updatedAnimal: Animal = {
+        ...existing,
+        lastAiDate: aiDate,
+        pregnancyChecked: false,
+      };
+      const updatedList = animals.map((a) =>
+        a.id === animalId ? updatedAnimal : a
+      );
+      setAnimals(updatedList);
+      if (!isFirebaseConfigured) {
+        saveToStorage(STORAGE_KEYS.animals, updatedList);
+      }
+
+      await writeDocSafe(COLLECTIONS.animals, animalId, updatedAnimal);
+    },
+    [animals, writeDocSafe]
+  );
 
   const activeFarmer = useMemo(
     () => farmers.find((f) => f.id === activeFarmerId) ?? farmers[0],
@@ -1000,6 +1587,8 @@ export function PashuCareProvider({
     () => ({
       isHydrated,
       firebaseConnected: isFirebaseConfigured,
+      firestoreError,
+      clearFirestoreError,
       authUser,
       role,
       setRole,
@@ -1019,6 +1608,7 @@ export function PashuCareProvider({
       createTriageCase,
       addConsultationMessage,
       replyToTriageCase,
+      resolveTriageCase,
       createHomeVisitRequest,
       updateHomeVisit,
       updateHomeVisitStatus,
@@ -1039,6 +1629,8 @@ export function PashuCareProvider({
     }),
     [
       isHydrated,
+      firestoreError,
+      clearFirestoreError,
       authUser,
       role,
       setRole,
@@ -1058,6 +1650,7 @@ export function PashuCareProvider({
       createTriageCase,
       addConsultationMessage,
       replyToTriageCase,
+      resolveTriageCase,
       createHomeVisitRequest,
       updateHomeVisit,
       updateHomeVisitStatus,

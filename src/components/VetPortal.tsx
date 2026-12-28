@@ -20,6 +20,7 @@ import {
   Send,
   Stethoscope,
   Trash2,
+  Truck,
   Video,
   X,
 } from "lucide-react";
@@ -46,9 +47,12 @@ export function VetPortal() {
     animals,
     triageCases,
     homeVisits,
+    medicineOrders,
     addConsultationMessage,
     replyToTriageCase,
+    resolveTriageCase,
     updateHomeVisit,
+    advanceOrderStatus,
   } = usePashuCare();
 
   const [activeCaseId, setActiveCaseId] = useState<string | null>(null);
@@ -86,10 +90,16 @@ export function VetPortal() {
   }, [triageCases]);
 
   const sosCount = triageCases.filter(
-    (c) => c.urgency === "SOS" && c.status !== "Prescribed"
+    (c) =>
+      c.urgency === "SOS" &&
+      c.status !== "Prescribed" &&
+      c.status !== "Resolved"
   ).length;
   const highCount = triageCases.filter(
-    (c) => c.urgency === "High" && c.status !== "Prescribed"
+    (c) =>
+      c.urgency === "High" &&
+      c.status !== "Prescribed" &&
+      c.status !== "Resolved"
   ).length;
   const pendingVisits = homeVisits.filter(
     (v) => v.status !== "Completed"
@@ -313,6 +323,17 @@ export function VetPortal() {
                         <FileText className="h-3.5 w-3.5" />
                         <span>{t("vetPortal.openDrawer")}</span>
                       </button>
+                      {c.status !== "Resolved" && (
+                        <button
+                          type="button"
+                          onClick={() => resolveTriageCase(c.id)}
+                          title={t("vetPortal.status.Resolved")}
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-white px-2.5 py-2 text-xs font-semibold text-[#14532D] hover:bg-emerald-50"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          <span>{t("vetPortal.status.Resolved")}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -514,6 +535,53 @@ export function VetPortal() {
                         </button>
                       </div>
                     )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Vet Pharmacy Orders Dispatch */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-5">
+            <div className="mb-3 flex items-center gap-2">
+              <Truck className="h-4 w-4 text-[#14532D]" />
+              <h2 className="text-sm font-bold text-slate-900">
+                {t("pharmacy.ordersTitle")} ({medicineOrders.length})
+              </h2>
+            </div>
+            <div className="max-h-72 space-y-2.5 overflow-y-auto pr-1">
+              {medicineOrders.map((order) => {
+                const owner = farmers.find((f) => f.id === order.farmerId);
+                return (
+                  <div
+                    key={order.id}
+                    className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-slate-900">
+                        #{order.id.toUpperCase()}
+                      </span>
+                      <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-[#14532D]">
+                        {t(`pharmacy.steps.${order.status}`)}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-slate-600">
+                      {owner?.name ?? order.farmerId} • {order.deliveryAddress}
+                    </div>
+                    <div className="mt-2 flex items-center justify-between">
+                      <span className="font-bold text-[#14532D]">
+                        ₹{order.totalAmount} ({order.items.length})
+                      </span>
+                      {order.status !== "Delivered" && (
+                        <button
+                          type="button"
+                          onClick={() => advanceOrderStatus(order.id)}
+                          className="rounded-md bg-[#14532D] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0f3f22]"
+                        >
+                          {t("pharmacy.advanceStep")}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               })}

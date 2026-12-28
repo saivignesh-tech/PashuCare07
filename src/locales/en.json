@@ -20,7 +20,7 @@
     "animals": "Animal Health Cards",
     "signOut": "Logout",
     "demoMode": "Demo Sandbox",
-    "firebaseReady": "Firebase Connected"
+    "firebaseReady": "Cloud Live"
   },
   "landing": {
     "chooseLanguage": "Choose Your Preferred Language",
