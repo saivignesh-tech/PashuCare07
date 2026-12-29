@@ -33,6 +33,7 @@ import type {
   UrgencyLevel,
 } from "@/types/pashucare";
 import { AnimalQRCardModal } from "./AnimalQRCardModal";
+import { VoiceInputButton } from "./VoiceInputButton";
 
 const URGENCY_ORDER: Record<UrgencyLevel, number> = {
   SOS: 0,
@@ -780,13 +781,21 @@ export function VetPortal() {
                     </div>
                   ))}
                 </div>
-                <div className="mt-3 flex gap-2">
+                <div className="mt-3 flex items-center gap-2">
                   <input
                     type="text"
                     value={threadInput}
                     onChange={(e) => setThreadInput(e.target.value)}
                     placeholder={t("vetPortal.replyPlaceholder")}
                     className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none focus:border-[#14532D] focus:bg-white"
+                  />
+                  <VoiceInputButton
+                    compact
+                    onTranscript={(spoken) =>
+                      setThreadInput((prev) =>
+                        prev.trim() ? `${prev.trim()} ${spoken}` : spoken
+                      )
+                    }
                   />
                   <button
                     type="button"

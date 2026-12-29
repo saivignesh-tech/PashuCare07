@@ -6,6 +6,7 @@ import {
   Building2,
   Clock,
   ExternalLink,
+  Info,
   MapPin,
   Navigation,
   Phone,
@@ -55,10 +56,16 @@ export function NearbyClinicsView() {
       {/* Header & Filter */}
       <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
         <div>
-          <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
-            <Building2 className="h-5 w-5 text-[#14532D]" />
-            <span>{t("clinics.title")}</span>
-          </h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
+              <Building2 className="h-5 w-5 text-[#14532D]" />
+              <span>{t("clinics.title")}</span>
+            </h2>
+            <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-[11px] font-bold text-[#D97706]">
+              <Info className="h-3 w-3" />
+              {t("clinics.simulatedBadge")}
+            </span>
+          </div>
           <p className="mt-0.5 text-xs text-slate-600">
             {t("clinics.subtitle")}
           </p>
