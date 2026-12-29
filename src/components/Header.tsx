@@ -2,6 +2,7 @@
 
 import React from "react";
 import {
+  AlertTriangle,
   Database,
   Globe,
   LogOut,
@@ -22,8 +23,14 @@ const LANG_OPTIONS: { code: LanguageCode; label: string }[] = [
 
 export function Header() {
   const { language, setLanguage, t } = useLanguage();
-  const { role, activeFarmer, firebaseConnected, signOutSession } =
-    usePashuCare();
+  const {
+    role,
+    activeFarmer,
+    firebaseConnected,
+    firestoreError,
+    clearFirestoreError,
+    signOutSession,
+  } = usePashuCare();
 
   return (
     <header className="no-print sticky top-0 z-40 border-b border-slate-200 bg-white/95 backdrop-blur">
@@ -38,7 +45,13 @@ export function Header() {
               <span className="truncate text-base font-bold tracking-tight text-slate-900 sm:text-lg">
                 {t("brand.name")}
               </span>
-              <span className="hidden rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-[#14532D] md:inline-flex items-center gap-1">
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                  firebaseConnected
+                    ? "border-emerald-300 bg-emerald-50 text-[#14532D]"
+                    : "border-amber-300 bg-amber-50 text-[#D97706]"
+                }`}
+              >
                 <Database className="h-3 w-3" />
                 {firebaseConnected ? t("nav.firebaseReady") : t("nav.demoMode")}
               </span>
@@ -105,6 +118,23 @@ export function Header() {
           )}
         </div>
       </div>
+      {firestoreError && (
+        <div className="border-t border-red-200 bg-red-50 px-4 py-2 text-xs text-[#DC2626]">
+          <div className="mx-auto flex max-w-7xl items-center justify-between gap-3">
+            <span className="inline-flex items-center gap-2 font-semibold">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              Firestore Sync Error: {firestoreError}
+            </span>
+            <button
+              type="button"
+              onClick={clearFirestoreError}
+              className="rounded border border-red-200 bg-white px-2 py-0.5 text-[11px] font-semibold hover:bg-red-100"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
     </header>
   );
 }

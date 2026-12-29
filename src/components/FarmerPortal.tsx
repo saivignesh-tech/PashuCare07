@@ -42,6 +42,7 @@ import { FarmerRegistrationModal } from "./FarmerRegistrationModal";
 import { HealthScheduleView } from "./HealthScheduleView";
 import { NearbyClinicsView } from "./NearbyClinicsView";
 import { PharmacyOrdersView } from "./PharmacyOrdersView";
+import { VoiceInputButton } from "./VoiceInputButton";
 
 type QuickServiceType = "triage" | "consult" | null;
 
@@ -844,9 +845,18 @@ export function FarmerPortal() {
                   </div>
 
                   <div>
-                    <label className="mb-1 block text-xs font-semibold text-slate-700">
-                      {t("phase2Preview.symptomInput")} *
-                    </label>
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <label className="block text-xs font-semibold text-slate-700">
+                        {t("phase2Preview.symptomInput")} *
+                      </label>
+                      <VoiceInputButton
+                        onTranscript={(spoken) =>
+                          setTriageSymptoms((prev) =>
+                            prev.trim() ? `${prev.trim()} ${spoken}` : spoken
+                          )
+                        }
+                      />
+                    </div>
                     <textarea
                       required
                       rows={3}

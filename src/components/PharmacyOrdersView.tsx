@@ -5,6 +5,7 @@ import {
   AlertCircle,
   CheckCircle2,
   ClipboardCheck,
+  Info,
   Package,
   Pill,
   ShoppingCart,
@@ -139,6 +140,17 @@ export function PharmacyOrdersView({ scopedAnimals }: PharmacyOrdersViewProps) {
 
   return (
     <div className="space-y-6">
+      {/* Honest Demo Transparency Notice */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-950">
+        <div className="flex items-start gap-2.5">
+          <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" />
+          <p className="leading-relaxed">{t("pharmacy.simulatedNotice")}</p>
+        </div>
+        <span className="shrink-0 rounded-full border border-amber-300 bg-white px-2.5 py-0.5 text-[11px] font-bold text-[#D97706]">
+          {t("pharmacy.simulatedBadge")}
+        </span>
+      </div>
+
       <div className="grid gap-6 lg:grid-cols-12">
         {/* Digital Prescriptions List */}
         <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 lg:col-span-7">

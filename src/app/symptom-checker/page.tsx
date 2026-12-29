@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { Header } from "@/components/Header";
 import { Footer } from "@/components/Footer";
+import { VoiceInputButton } from "@/components/VoiceInputButton";
 import { useLanguage } from "@/context/LanguageContext";
 import { usePashuCare } from "@/context/PashuCareContext";
 import type { AiTriageResponse, SymptomKey } from "@/types/pashucare";
@@ -354,9 +355,18 @@ export default function SymptomCheckerPage() {
 
               {/* Additional Notes */}
               <div>
-                <label className="mb-1.5 block text-xs font-semibold text-slate-700">
-                  {t("aiChecker.additionalNotes")}
-                </label>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    {t("aiChecker.additionalNotes")}
+                  </label>
+                  <VoiceInputButton
+                    onTranscript={(spoken) =>
+                      setNotes((prev) =>
+                        prev.trim() ? `${prev.trim()} ${spoken}` : spoken
+                      )
+                    }
+                  />
+                </div>
                 <textarea
                   rows={2}
                   value={notes}

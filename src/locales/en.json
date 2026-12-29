@@ -20,7 +20,7 @@
     "animals": "Animal Health Cards",
     "signOut": "Logout",
     "demoMode": "Demo Sandbox",
-    "firebaseReady": "Firebase Connected"
+    "firebaseReady": "Cloud Live"
   },
   "landing": {
     "chooseLanguage": "Choose Your Preferred Language",
@@ -339,6 +339,8 @@
     "quantityLabel": "Quantity",
     "statusLabel": "Status",
     "legacyOrderFallback": "Legacy order record — detailed medicine line items are unavailable for this archived order.",
+    "simulatedBadge": "Simulated Pharmacy · Demo Sandbox",
+    "simulatedNotice": "Simulated Pharmacy · Demo Sandbox — Checkout and delivery tracking stages are prototype workflows planned for future veterinary pharmacy integration.",
     "steps": {
       "Prescribed": "Prescribed",
       "Packed at Vet Pharmacy": "Packed at Vet Pharmacy",
@@ -383,6 +385,7 @@
     "osmTab": "OpenStreetMap",
     "legend24x7": "24x7 Emergency",
     "legendDispensary": "Govt Dispensary",
+    "simulatedBadge": "Simulated Clinic Data · Demo Locations",
     "types": {
       "24x7 Polyclinic": "24x7 Polyclinic",
       "Mobile Vet Unit": "Mobile Vet Unit",
@@ -469,5 +472,10 @@
     "tagline": "PashuCare • Multilingual Livestock Healthcare Platform (Modules 1–10)",
     "resetDemo": "Reset Demo Data",
     "resetDone": "Demo data restored!"
+  },
+  "voice": {
+    "tapToSpeak": "Tap to speak",
+    "listening": "Listening...",
+    "unsupported": "Voice input is unavailable in this browser"
   }
 }

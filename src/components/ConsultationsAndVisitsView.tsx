@@ -17,6 +17,7 @@ import { useLanguage } from "@/context/LanguageContext";
 import { usePashuCare } from "@/context/PashuCareContext";
 import { getTodayDateString } from "@/lib/scheduleEngine";
 import type { Animal, UrgencyLevel } from "@/types/pashucare";
+import { VoiceInputButton } from "./VoiceInputButton";
 
 interface ConsultationsAndVisitsViewProps {
   scopedAnimals: Animal[];
@@ -204,7 +205,7 @@ export function ConsultationsAndVisitsView({
                       <span>{m.text}</span>
                     </div>
                   ))}
-                  <div className="flex gap-2 pt-1">
+                  <div className="flex items-center gap-2 pt-1">
                     <input
                       type="text"
                       value={replyDrafts[c.id] ?? ""}
@@ -216,6 +217,20 @@ export function ConsultationsAndVisitsView({
                       }
                       placeholder={t("consultation.replyToVet")}
                       className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs outline-none focus:border-[#14532D]"
+                    />
+                    <VoiceInputButton
+                      compact
+                      onTranscript={(spoken) =>
+                        setReplyDrafts((prev) => {
+                          const existing = prev[c.id] ?? "";
+                          return {
+                            ...prev,
+                            [c.id]: existing.trim()
+                              ? `${existing.trim()} ${spoken}`
+                              : spoken,
+                          };
+                        })
+                      }
                     />
                     <button
                       type="button"
